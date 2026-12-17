@@ -1,0 +1,27 @@
+# dedicated-vm runner (Core instance runner protocol v2). Core's cloud.yml binds
+# it as saas_runners.<alias>: { endpoint: http://127.0.0.1:8181/, token_file: ... }
+# and offerings select it with target.runner: <alias>.
+listen: 127.0.0.1:8181
+# The same secret as saas_runners.<alias>.token_file in Core.
+token_file: /run/spitzli/runner/token
+# Private (0700) state: one JSON record per instance, per-VM SSH keys, the
+# pinned host keys and ssh control sockets. Never contains values. At most 64 bytes.
+state_dir: /var/lib/spitzli/dedicated-vm
+# Providers, reached over gRPC with their RPC credentials only.
+vm:
+  endpoint: http://127.0.0.1:8791
+  rpc_token_file: /run/hetzner/rpc
+dns:
+  endpoint: http://127.0.0.1:8793
+  rpc_token_file: /run/cloudflare/rpc
+# Optional: the instance's owned buckets are removed after its server.
+bucket:
+  endpoint: http://127.0.0.1:8794
+  rpc_token_file: /run/r2/rpc
+# Installed over SSH when a VM does not have them yet (linux-amd64 profiles).
+bootstrap:
+  k3s_channel: v1.35
+  helm_version: v3.19.0
+  helm_sha256: "<sha256 of helm-v3.19.0-linux-amd64.tar.gz>"
+# Answers 2xx over public HTTPS once the workload is up.
+health_path: /healthz
