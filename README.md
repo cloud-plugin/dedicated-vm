@@ -70,8 +70,26 @@ other failures 503.
 
 The chart receives `spitzli.instance`, `spitzli.host`, `spitzli.generation`
 and `spitzli.envSecret` and should load its environment with
-`envFrom: [{secretRef: {name: spitzli-env}}]`. Values never reach the runner's
-disk or logs.
+`envFrom: [{secretRef: {name: spitzli-env}}]`. The runner never writes values
+to its state or logs.
+
+### Deployment-owned values
+
+Use the optional `env_files` mapping to supply values that Core cannot set,
+such as pull credentials for private GHCR images. Each path points to a file
+on the runner host. **Every instance served by this runner receives these
+values** in its `spitzli-env` Secret.
+
+```yaml
+env_files:
+  REGISTRY_USER: /run/spitzli/registry-user
+  REGISTRY_TOKEN: /run/spitzli/registry-token
+```
+
+Names must match `[A-Z_][A-Z0-9_]{0,127}`. At the start of each apply attempt,
+the runner reads the files as UTF-8 and strips trailing CR and LF characters.
+Rotated values take effect on the next apply. A matching name from Core
+returns 422. An unreadable file returns 503.
 
 ## Delete
 

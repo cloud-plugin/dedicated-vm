@@ -84,6 +84,11 @@ pub struct Settings {
     #[serde(default)]
     pub bucket: Option<Endpoint>,
     pub bootstrap: ssh::Bootstrap,
+    /// Deployment-owned values added to every instance's `spitzli-env`, such as
+    /// registry pull credentials: name to a file read on each apply. Core's
+    /// values may not use these names.
+    #[serde(default)]
+    pub env_files: BTreeMap<String, PathBuf>,
     /// HTTPS path on the instance host that answers 2xx once the workload is up.
     #[serde(default = "default_health_path")]
     pub health_path: String,
@@ -137,6 +142,10 @@ impl Settings {
                 "provider endpoints need loopback HTTP or HTTPS"
             );
         }
+        ensure!(
+            self.env_files.keys().all(|name| env_name(name)),
+            "invalid env_files name"
+        );
         self.bootstrap.validate()
     }
 }
@@ -196,6 +205,35 @@ pub trait Remote: Send + Sync + 'static {
 pub enum Kind {
     Apply,
     Delete,
+}
+
+fn env_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Add the deployment-owned values; a Core value under the same name is refused.
+fn with_env_files(
+    mut values: BTreeMap<String, String>,
+    files: &BTreeMap<String, PathBuf>,
+) -> Result<BTreeMap<String, String>, Failure> {
+    for (name, path) in files {
+        if values.contains_key(name) {
+            return Err(Failure::Refused(format!(
+                "value {name} is deployment-owned"
+            )));
+        }
+        let value = std::fs::read_to_string(path)
+            .map_err(|_| Failure::Transient(format!("env file for {name} unavailable")))?;
+        values.insert(
+            name.clone(),
+            value.trim_end_matches(['\r', '\n']).to_owned(),
+        );
+    }
+    Ok(values)
 }
 
 /// Durable per-instance record. Never holds values or tokens.
@@ -412,6 +450,7 @@ pub struct Runner<R> {
     providers: Providers,
     remote: R,
     http: reqwest::Client,
+    env_files: BTreeMap<String, PathBuf>,
     slots: Mutex<HashMap<String, Slot>>,
     /// Delay between rounds of a waiting step.
     pub(crate) poll: Duration,
@@ -500,6 +539,7 @@ impl<R: Remote> Runner<R> {
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(20))
                 .build()?,
+            env_files: settings.env_files.clone(),
             slots: Mutex::new(slots),
             poll: Duration::from_secs(5),
         })
@@ -624,17 +664,13 @@ impl<R: Remote> Runner<R> {
             return Err(unavailable("values"));
         }
         let values: Values = response.json().await.map_err(|_| unavailable("values"))?;
-        let env_name = |name: &str| {
-            (1..=128).contains(&name.len())
-                && !name.as_bytes()[0].is_ascii_digit()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        };
         if !values.values.keys().all(|name| env_name(name)) {
             return Err(Failure::Refused("invalid value name".into()));
         }
-        Ok((values.values, chart.to_vec()))
+        Ok((
+            with_env_files(values.values, &self.env_files)?,
+            chart.to_vec(),
+        ))
     }
 
     async fn handle(
