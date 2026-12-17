@@ -23,5 +23,10 @@ bootstrap:
   k3s_channel: v1.35
   helm_version: v3.19.0
   helm_sha256: "<sha256 of helm-v3.19.0-linux-amd64.tar.gz>"
+# Optional deployment-owned values added to every instance's spitzli-env,
+# for example registry pull credentials. Core values may not use these names.
+# env_files:
+#   REGISTRY_USER: /run/spitzli/registry-user
+#   REGISTRY_TOKEN: /run/spitzli/registry-token
 # Answers 2xx over public HTTPS once the workload is up.
 health_path: /healthz
