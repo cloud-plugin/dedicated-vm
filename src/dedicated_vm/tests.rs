@@ -47,6 +47,7 @@ const INSTANCE: &str = "7000000000000001";
 const HOST: &str = "acme-prod.apps.example.invalid";
 const IPV4: &str = "203.0.113.10";
 const RUNNER_TOKEN: &str = "runner-token-0123456789abcdef0123456789abcdef";
+const VIEWER_TOKEN: &str = "viewer-token-0123456789abcdef0123456789abcdef";
 const CHART: &[u8] = b"fixture chart bytes";
 
 // ---------------------------------------------------------------- state machine
@@ -58,6 +59,7 @@ fn slot(generation: i64, kind: Kind, done: bool, run: Run) -> Slot {
             kind,
             progress: "deploy".into(),
             done,
+            ipv4: None,
         },
         run,
     }
@@ -534,6 +536,7 @@ async fn artifact(
 }
 
 type Deployed = (String, i64, String, BTreeMap<String, String>);
+type ViewerCall = (String, Option<BTreeMap<String, String>>);
 
 #[derive(Clone, Default)]
 struct FakeRemote {
@@ -542,6 +545,9 @@ struct FakeRemote {
     fail_once: Arc<AtomicBool>,
     /// Deploy futures not yet dropped.
     live: Arc<AtomicUsize>,
+    /// Viewer starts (`Some` secrets) and stops (`None`), with the VM address.
+    viewers: Arc<Mutex<Vec<ViewerCall>>>,
+    tunnels: Arc<AtomicUsize>,
 }
 
 /// Counts a live deploy future; its slow drop exposes a join that is not awaited.
@@ -582,6 +588,38 @@ impl Remote for FakeRemote {
 
     async fn healthy(&self, host: &str) -> bool {
         host == HOST
+    }
+
+    async fn viewer(
+        &self,
+        target: &Target<'_>,
+        deployment: &str,
+        secrets: Option<&BTreeMap<String, String>>,
+    ) -> Result<(), Failure> {
+        assert_eq!(deployment, "tabularis");
+        self.viewers
+            .lock()
+            .unwrap()
+            .push((target.ipv4.into(), secrets.cloned()));
+        Ok(())
+    }
+
+    fn tunnel(
+        &self,
+        target: &Target<'_>,
+        socket: &Path,
+        upstream: std::net::SocketAddr,
+    ) -> Result<tokio::process::Child, Failure> {
+        assert_eq!(target.ipv4, IPV4);
+        assert!(target.dir.join("known_hosts").exists());
+        assert_eq!(upstream.to_string(), "10.43.200.80:8080");
+        self.tunnels.fetch_add(1, Ordering::SeqCst);
+        std::fs::write(socket, b"").unwrap();
+        Ok(tokio::process::Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap())
     }
 }
 
@@ -625,6 +663,7 @@ impl Harness {
         let secrets = temp_dir(&format!("{name}-secrets"));
         std::fs::write(secrets.join("runner"), RUNNER_TOKEN).unwrap();
         std::fs::write(secrets.join("rpc"), crate::tests::RPC_TOKEN).unwrap();
+        std::fs::write(secrets.join("viewer"), VIEWER_TOKEN).unwrap();
         let mut stops: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
         let mut endpoint = async |register: Box<
             dyn FnOnce(plugin_server::PluginServer) -> plugin_server::PluginServer,
@@ -671,6 +710,12 @@ impl Harness {
                 helm_sha256: "a".repeat(64),
             },
             health_path: "/healthz".into(),
+            viewer: Some(Viewer {
+                token_file: secrets.join("viewer"),
+                socket_dir: temp_dir(&format!("{name}-sockets")),
+                upstream: "10.43.200.80:8080".parse().unwrap(),
+                deployment: "tabularis".into(),
+            }),
         };
         let mut harness = Self {
             world,
@@ -844,7 +889,7 @@ async fn applies_reconciles_and_deletes_in_order() {
     assert!(pinned.starts_with(&format!("spitzli-{INSTANCE} ssh-ed25519 ")));
     assert_eq!(
         h.record(),
-        json!({"generation": 1, "kind": "apply", "progress": "health", "done": true})
+        json!({"generation": 1, "kind": "apply", "progress": "health", "done": true, "ipv4": IPV4})
     );
 
     // A lost acknowledgement replays the echo without new work.
@@ -1042,4 +1087,91 @@ async fn unsupported_engines_are_refused_without_fetching_values() {
     assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(h.core.values_fetched.load(Ordering::SeqCst), 0);
     assert!(h.log().is_empty());
+}
+
+#[tokio::test]
+async fn viewer_tunnels_follow_the_deployment() {
+    let h = Harness::start("viewer").await;
+    let url = format!("{}/v2/instances/{INSTANCE}/viewer", h.origin);
+    let secrets = BTreeMap::from([("TABULARIS_READER_PASSWORD".to_owned(), "reader".to_owned())]);
+    let open = |token: &str, body: Value| h.client.put(&url).bearer_auth(token).json(&body).send();
+    let close = || h.client.delete(&url).bearer_auth(VIEWER_TOKEN).send();
+
+    // Core's runner token does not open tunnels, and nothing is deployed yet.
+    let body = json!({ "secrets": secrets });
+    assert_eq!(
+        open(RUNNER_TOKEN, body.clone()).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        open(VIEWER_TOKEN, body.clone()).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+
+    let (ready, _) = h.settle(Kind::Apply, 1).await;
+    assert_eq!(ready.status(), StatusCode::OK);
+    for invalid in [
+        json!({ "secrets": {} }),
+        json!({ "secrets": { "lower": "x" } }),
+        json!({ "secrets": { "EMPTY": "" } }),
+        json!({ "secrets": secrets, "extra": 1 }),
+    ] {
+        assert_eq!(
+            open(VIEWER_TOKEN, invalid).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    let opened = open(VIEWER_TOKEN, body.clone()).await.unwrap();
+    assert_eq!(opened.status(), StatusCode::OK);
+    let socket = PathBuf::from(
+        opened.json::<Value>().await.unwrap()["socket"]
+            .as_str()
+            .unwrap(),
+    );
+    let socket_dir = h.settings.viewer.as_ref().unwrap().socket_dir.clone();
+    assert_eq!(socket, socket_dir.join(format!("{INSTANCE}.sock")));
+    assert!(socket.exists());
+    // A second open refreshes the Secret and keeps the live tunnel.
+    assert_eq!(
+        open(VIEWER_TOKEN, body.clone()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(h.remote.tunnels.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *h.remote.viewers.lock().unwrap(),
+        vec![
+            (IPV4.to_owned(), Some(secrets.clone())),
+            (IPV4.to_owned(), Some(secrets.clone()))
+        ]
+    );
+    // Secrets never reach the runner's state directory.
+    for (path, bytes) in files(&h.settings.state_dir) {
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("reader"),
+            "{}",
+            path.display()
+        );
+    }
+
+    assert_eq!(close().await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert!(!socket.exists());
+    assert_eq!(
+        h.remote.viewers.lock().unwrap().last(),
+        Some(&(IPV4.to_owned(), None))
+    );
+
+    // Deleting the instance closes the tunnel and refuses new ones.
+    assert_eq!(
+        open(VIEWER_TOKEN, body.clone()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(h.remote.tunnels.load(Ordering::SeqCst), 2);
+    let (deleted, _) = h.settle(Kind::Delete, 1).await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert!(!socket.exists());
+    assert_eq!(
+        open(VIEWER_TOKEN, body).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
 }

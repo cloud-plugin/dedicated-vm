@@ -82,10 +82,37 @@ buckets until the list is empty. It answers 204 with
 removes the instance's keys. A provider refusal returns 422, so Core keeps the
 deletion open.
 
+## Database viewer tunnels
+
+With the optional `viewer` settings the runner opens SSH tunnels for the
+database-viewer proxy (Spitzli ADR 0010). Core refuses the viewer for SaaS
+offerings; operators of customer instances reach a database only after the
+customer has approved it in Core.
+
+```yaml
+viewer:
+  token_file: /run/spitzli/runner/viewer-token   # the proxy's own secret
+  socket_dir: /run/spitzli/viewer                # shared with the proxy's group only
+  upstream: 10.43.200.80:8080                    # viewer Service inside the VM
+  deployment: tabularis
+```
+
+`PUT /v2/instances/<id>/viewer {"secrets": {"NAME": "value"}}` needs the
+proxy's bearer token and a finished deployment (409 otherwise). It stores the
+secrets as the Secret `spitzli-viewer` in `spitzli-<id>`, scales the
+`deployment` to one ready replica and forwards `<socket_dir>/<id>.sock` to
+`upstream` with `ssh -N` over the instance's pinned host key, on its own
+connection without the control master. The socket has mode 0660; there are no
+TCP ports. It answers `200 {"socket": ...}` and keeps a live tunnel on repeated
+calls. `DELETE` closes the tunnel, scales the viewer to zero and removes the
+Secret. Deleting the instance closes its tunnel first. The chart should keep
+the viewer at zero replicas and load `spitzli-viewer` with `envFrom`. Secrets
+never reach the runner's disk or logs.
+
 ## State and logs
 
 Each instance has a small JSON record in `state_dir` (generation, kind,
-progress, done), written atomically, so a restarted runner resumes and replays
+progress, done and, once deployed, the VM's IPv4 address), written atomically, so a restarted runner resumes and replays
 finished answers. Logs carry `request_id`, `instance`, `generation`, `job` and
 `kind`.
 

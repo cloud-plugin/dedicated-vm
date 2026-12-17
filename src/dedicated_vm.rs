@@ -13,6 +13,12 @@
 //! live only in the memory of that attempt. The durable state per instance is
 //! a small JSON record (generation, kind, progress, done) plus the runner's
 //! own per-VM SSH client key and pinned host key.
+//!
+//! With `viewer` set, the database-viewer proxy (ADR 0010) opens a tunnel per
+//! instance: `PUT /v2/instances/<id>/viewer` stores the viewer's Secret on the
+//! VM, scales the viewer up and forwards the Unix socket
+//! `<socket_dir>/<id>.sock` over the pinned SSH connection to the viewer
+//! Service inside the VM. `DELETE` closes it again.
 use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
@@ -87,10 +93,34 @@ pub struct Settings {
     /// HTTPS path on the instance host that answers 2xx once the workload is up.
     #[serde(default = "default_health_path")]
     pub health_path: String,
+    /// Optional tunnels for the database-viewer proxy.
+    #[serde(default)]
+    pub viewer: Option<Viewer>,
 }
 
 fn default_health_path() -> String {
     "/healthz".into()
+}
+
+/// Tunnels for the database-viewer proxy (ADR 0010).
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Viewer {
+    /// The proxy's own secret; Core's runner token does not open tunnels.
+    pub token_file: PathBuf,
+    /// One `<instance>.sock` per open tunnel (mode 0660); share the directory
+    /// with the proxy's group only.
+    pub socket_dir: PathBuf,
+    /// The viewer Service inside the VM's cluster, for example `10.43.200.80:8080`.
+    pub upstream: SocketAddr,
+    /// The viewer Deployment in the instance namespace; the chart keeps it at
+    /// zero replicas.
+    #[serde(default = "default_viewer_deployment")]
+    pub deployment: String,
+}
+
+fn default_viewer_deployment() -> String {
+    "tabularis".into()
 }
 
 #[derive(Clone, Deserialize)]
@@ -120,6 +150,21 @@ impl Settings {
                     .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b)),
             "invalid health_path"
         );
+        if let Some(viewer) = &self.viewer {
+            // `<socket_dir>/<19 digits>.sock` stays below the 108-byte socket limit.
+            ensure!(
+                viewer.socket_dir.is_absolute() && viewer.socket_dir.as_os_str().len() <= 80,
+                "viewer.socket_dir must be an absolute path of at most 80 bytes"
+            );
+            ensure!(
+                dns_label(&viewer.deployment),
+                "viewer.deployment must be a DNS label"
+            );
+            ensure!(
+                !viewer.upstream.ip().is_unspecified() && viewer.upstream.port() != 0,
+                "viewer.upstream needs an address and a port"
+            );
+        }
         for endpoint in [Some(&self.vm), Some(&self.dns), self.bucket.as_ref()]
             .into_iter()
             .flatten()
@@ -189,6 +234,22 @@ pub trait Remote: Send + Sync + 'static {
         env: &BTreeMap<String, String>,
     ) -> impl Future<Output = Result<(), Failure>> + Send;
     fn healthy(&self, host: &str) -> impl Future<Output = bool> + Send;
+    /// Store `secrets` as the Secret `spitzli-viewer` and scale `deployment`
+    /// to one ready replica; with `None` scale it to zero and remove the Secret.
+    fn viewer(
+        &self,
+        target: &Target<'_>,
+        deployment: &str,
+        secrets: Option<&BTreeMap<String, String>>,
+    ) -> impl Future<Output = Result<(), Failure>> + Send;
+    /// Forward the Unix socket `socket` to `upstream` inside the VM. The child
+    /// is killed when dropped.
+    fn tunnel(
+        &self,
+        target: &Target<'_>,
+        socket: &Path,
+        upstream: SocketAddr,
+    ) -> Result<tokio::process::Child, Failure>;
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -206,6 +267,9 @@ pub struct Record {
     pub kind: Kind,
     pub progress: String,
     pub done: bool,
+    /// The VM's address, kept for viewer tunnels once it has been deployed to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<String>,
 }
 
 /// In-memory state of the current attempt for a record.
@@ -306,6 +370,14 @@ fn dns_label(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn env_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
 fn sha256_hex(value: &str) -> bool {
@@ -413,6 +485,9 @@ pub struct Runner<R> {
     remote: R,
     http: reqwest::Client,
     slots: Mutex<HashMap<String, Slot>>,
+    viewer: Option<Viewer>,
+    /// Open viewer tunnels. Lock order: `tunnels` before `slots`.
+    tunnels: Mutex<HashMap<String, tokio::process::Child>>,
     /// Delay between rounds of a waiting step.
     pub(crate) poll: Duration,
 }
@@ -501,17 +576,24 @@ impl<R: Remote> Runner<R> {
                 .timeout(Duration::from_secs(20))
                 .build()?,
             slots: Mutex::new(slots),
+            viewer: settings.viewer.clone(),
+            tunnels: Mutex::new(HashMap::new()),
             poll: Duration::from_secs(5),
         })
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
-        Router::new()
-            .route(
-                "/v2/instances/{instance}",
-                put(apply::<R>).delete(delete::<R>),
-            )
-            .with_state(self.clone())
+        let mut router = Router::new().route(
+            "/v2/instances/{instance}",
+            put(apply::<R>).delete(delete::<R>),
+        );
+        if self.viewer.is_some() {
+            router = router.route(
+                "/v2/instances/{instance}/viewer",
+                put(open_viewer::<R>).delete(close_viewer::<R>),
+            );
+        }
+        router.with_state(self.clone())
     }
 
     fn record_path(&self, instance: &str) -> PathBuf {
@@ -530,8 +612,13 @@ impl<R: Remote> Runner<R> {
         })
     }
 
-    /// Record progress of the attempt that still owns the slot.
-    async fn progress(&self, job: &Job, kind: Kind, code: &str) -> Result<(), Failure> {
+    /// Change the record of the attempt that still owns the slot.
+    async fn update(
+        &self,
+        job: &Job,
+        kind: Kind,
+        change: impl FnOnce(&mut Record),
+    ) -> Result<(), Failure> {
         let mut slots = self.slots.lock().await;
         let Some(slot) = slots
             .get_mut(&job.instance)
@@ -539,11 +626,16 @@ impl<R: Remote> Runner<R> {
         else {
             return Err(Failure::Transient("attempt superseded".into()));
         };
-        slot.record.progress = code.into();
+        change(&mut slot.record);
         let record = slot.record.clone();
         drop(slots);
-        tracing::info!(progress = code, "instance progress");
         self.persist(&job.instance, &record)
+    }
+
+    async fn progress(&self, job: &Job, kind: Kind, code: &str) -> Result<(), Failure> {
+        tracing::info!(progress = code, "instance progress");
+        self.update(job, kind, |record| record.progress = code.into())
+            .await
     }
 
     async fn finish(&self, job: &Job, kind: Kind, outcome: Result<bool, Failure>) {
@@ -624,13 +716,6 @@ impl<R: Remote> Runner<R> {
             return Err(unavailable("values"));
         }
         let values: Values = response.json().await.map_err(|_| unavailable("values"))?;
-        let env_name = |name: &str| {
-            (1..=128).contains(&name.len())
-                && !name.as_bytes()[0].is_ascii_digit()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        };
         if !values.values.keys().all(|name| env_name(name)) {
             return Err(Failure::Refused("invalid value name".into()));
         }
@@ -690,17 +775,7 @@ impl<R: Remote> Runner<R> {
     }
 
     async fn authorized(&self, headers: &HeaderMap) -> bool {
-        let Ok(token) = crate::secret(&self.token_file).await else {
-            tracing::error!("runner token unavailable");
-            return false;
-        };
-        let presented = headers
-            .get(header::AUTHORIZATION)
-            .map(HeaderValue::as_bytes)
-            .unwrap_or_default();
-        // Compare digests so the comparison time does not depend on the token.
-        let digest = |bytes: &[u8]| ring::digest::digest(&ring::digest::SHA256, bytes);
-        digest(presented).as_ref() == digest(format!("Bearer {token}").as_bytes()).as_ref()
+        authorized(&self.token_file, headers).await
     }
 
     async fn respond(
@@ -794,6 +869,11 @@ impl<R: Remote> Runner<R> {
             }
             .into(),
             done: false,
+            // The VM normally keeps its address across generations.
+            ipv4: slots
+                .get(&job.instance)
+                .and_then(|slot| slot.record.ipv4.clone())
+                .filter(|_| kind == Kind::Apply),
         };
         // Cancel and await the running attempt before any new work or answer, so
         // its steps (and their `kill_on_drop` ssh children) are gone. The old task
@@ -906,6 +986,8 @@ impl<R: Remote> Runner<R> {
                 "the VM changed before deployment".into(),
             ));
         }
+        self.update(job, Kind::Apply, |record| record.ipv4 = Some(ipv4.clone()))
+            .await?;
         let target = Target {
             instance: &job.instance,
             generation: job.generation,
@@ -932,6 +1014,13 @@ impl<R: Remote> Runner<R> {
     /// DNS → owned unprotected server → storage. `Ok(false)` while storage
     /// is still emptying.
     async fn delete_vm(&self, job: &Job) -> Result<bool, Failure> {
+        // The record already says Delete, so no tunnel opens after this.
+        if self.tunnels.lock().await.remove(&job.instance).is_some() {
+            tracing::info!("viewer tunnel closed for deletion");
+        }
+        if let Some(viewer) = &self.viewer {
+            let _ = std::fs::remove_file(viewer.socket_dir.join(format!("{}.sock", job.instance)));
+        }
         self.progress(job, Kind::Delete, DNS_REMOVAL).await?;
         let mut dns = self.providers.dns.clone();
         let mut absent = false;
@@ -1030,6 +1119,192 @@ impl<R: Remote> Runner<R> {
         }
         Ok(true)
     }
+}
+
+async fn authorized(token_file: &Path, headers: &HeaderMap) -> bool {
+    let Ok(token) = crate::secret(token_file).await else {
+        tracing::error!("bearer token file unavailable");
+        return false;
+    };
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .map(HeaderValue::as_bytes)
+        .unwrap_or_default();
+    // Compare digests so the comparison time does not depend on the token.
+    let digest = |bytes: &[u8]| ring::digest::digest(&ring::digest::SHA256, bytes);
+    digest(presented).as_ref() == digest(format!("Bearer {token}").as_bytes()).as_ref()
+}
+
+/// Body of `PUT /v2/instances/<id>/viewer`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewerOpen {
+    /// Environment of the viewer (reader password, proxy secret, ...).
+    secrets: BTreeMap<String, String>,
+}
+
+impl<R: Remote> Runner<R> {
+    /// Address of a finished deployment that a viewer may reach.
+    async fn deployed(&self, instance: &str) -> Option<(i64, String)> {
+        let slots = self.slots.lock().await;
+        let record = &slots.get(instance)?.record;
+        if record.kind != Kind::Apply || !record.done {
+            return None;
+        }
+        Some((record.generation, record.ipv4.clone()?))
+    }
+
+    async fn viewer_request(
+        &self,
+        instance: &str,
+        headers: &HeaderMap,
+    ) -> Result<&Viewer, StatusCode> {
+        let viewer = self.viewer.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+        if !authorized(&viewer.token_file, headers).await {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if !decimal_id(instance) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(viewer)
+    }
+
+    async fn open_viewer(&self, instance: String, headers: HeaderMap, body: Bytes) -> Response {
+        let viewer = match self.viewer_request(&instance, &headers).await {
+            Ok(viewer) => viewer,
+            Err(status) => return status.into_response(),
+        };
+        let Ok(ViewerOpen { secrets }) = serde_json::from_slice(&body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if secrets.is_empty()
+            || secrets.len() > 16
+            || !secrets
+                .iter()
+                .all(|(name, value)| env_name(name) && (1..=4096).contains(&value.len()))
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let span = tracing::info_span!("viewer_open", instance);
+        async {
+            // Held for the whole open so a deletion cannot slip in between the
+            // check and the new tunnel.
+            let mut tunnels = self.tunnels.lock().await;
+            let Some((generation, ipv4)) = self.deployed(&instance).await else {
+                return StatusCode::CONFLICT.into_response();
+            };
+            let dir = self.instance_dir(&instance);
+            let target = Target {
+                instance: &instance,
+                generation,
+                host: "",
+                ipv4: &ipv4,
+                dir: &dir,
+                sha256: "",
+            };
+            if let Err(failure) = self
+                .remote
+                .viewer(&target, &viewer.deployment, Some(&secrets))
+                .await
+            {
+                tracing::warn!(failure = ?failure, "viewer could not start");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            drop(secrets);
+            let socket = viewer.socket_dir.join(format!("{instance}.sock"));
+            let alive = tunnels
+                .get_mut(&instance)
+                .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+            if !alive {
+                let _ = std::fs::remove_file(&socket);
+                match self.remote.tunnel(&target, &socket, viewer.upstream) {
+                    Ok(child) => tunnels.insert(instance.clone(), child),
+                    Err(failure) => {
+                        tracing::warn!(failure = ?failure, "viewer tunnel could not start");
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                };
+                // ssh binds the socket once the connection is up.
+                let mut bound = false;
+                for _ in 0..150 {
+                    if socket.exists() {
+                        bound = true;
+                        break;
+                    }
+                    let exited = tunnels
+                        .get_mut(&instance)
+                        .is_none_or(|child| !matches!(child.try_wait(), Ok(None)));
+                    if exited {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if !bound {
+                    tunnels.remove(&instance);
+                    tracing::warn!("viewer tunnel did not bind its socket");
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                tracing::info!("viewer tunnel opened");
+            }
+            axum::Json(serde_json::json!({ "socket": socket })).into_response()
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn close_viewer(&self, instance: String, headers: HeaderMap) -> Response {
+        let viewer = match self.viewer_request(&instance, &headers).await {
+            Ok(viewer) => viewer,
+            Err(status) => return status.into_response(),
+        };
+        let span = tracing::info_span!("viewer_close", instance);
+        async {
+            let mut tunnels = self.tunnels.lock().await;
+            if tunnels.remove(&instance).is_some() {
+                tracing::info!("viewer tunnel closed");
+            }
+            let _ = std::fs::remove_file(viewer.socket_dir.join(format!("{instance}.sock")));
+            // Without a finished deployment there is no viewer to stop.
+            let Some((generation, ipv4)) = self.deployed(&instance).await else {
+                return StatusCode::NO_CONTENT.into_response();
+            };
+            let dir = self.instance_dir(&instance);
+            let target = Target {
+                instance: &instance,
+                generation,
+                host: "",
+                ipv4: &ipv4,
+                dir: &dir,
+                sha256: "",
+            };
+            match self.remote.viewer(&target, &viewer.deployment, None).await {
+                Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                Err(failure) => {
+                    tracing::warn!(failure = ?failure, "viewer could not stop");
+                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                }
+            }
+        }
+        .instrument(span)
+        .await
+    }
+}
+
+async fn open_viewer<R: Remote>(
+    State(runner): State<Arc<Runner<R>>>,
+    UrlPath(instance): UrlPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    runner.open_viewer(instance, headers, body).await
+}
+
+async fn close_viewer<R: Remote>(
+    State(runner): State<Arc<Runner<R>>>,
+    UrlPath(instance): UrlPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    runner.close_viewer(instance, headers).await
 }
 
 async fn apply<R: Remote>(
