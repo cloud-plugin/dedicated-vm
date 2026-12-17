@@ -18,7 +18,10 @@
 //! instance: `PUT /v2/instances/<id>/viewer` stores the viewer's Secret on the
 //! VM, scales the viewer up and forwards the Unix socket
 //! `<socket_dir>/<id>.sock` over the pinned SSH connection to the viewer
-//! Service inside the VM. `DELETE` closes it again.
+//! Service inside the VM. `DELETE` closes it again, and so does the runner
+//! after `viewer.idle_seconds` without a renewing `PUT`. Only instances whose
+//! apply job carried Core's `viewer` flag (an offering without SaaS mode that
+//! includes the viewer) get tunnels.
 use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
@@ -117,10 +120,41 @@ pub struct Viewer {
     /// zero replicas.
     #[serde(default = "default_viewer_deployment")]
     pub deployment: String,
+    /// The proxy's group: `socket_dir` must be owned by the runner, belong to
+    /// this group and have mode 0750, so nobody else can place sockets there.
+    pub socket_group: u32,
+    /// Seconds without a renewing `PUT` before the runner closes a tunnel
+    /// itself (the proxy renews every minute).
+    #[serde(default = "default_viewer_idle")]
+    pub idle_seconds: u64,
 }
 
 fn default_viewer_deployment() -> String {
     "tabularis".into()
+}
+
+fn default_viewer_idle() -> u64 {
+    300
+}
+
+impl Viewer {
+    /// `socket_dir` exists, is a directory owned by this process's user and
+    /// `socket_group`, with mode 0750.
+    fn check_socket_dir(&self) -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = std::fs::symlink_metadata(&self.socket_dir)
+            .with_context(|| format!("viewer.socket_dir {}", self.socket_dir.display()))?;
+        // The owner of /proc/self is this process's effective user.
+        let user = std::fs::metadata("/proc/self")?.uid();
+        ensure!(
+            dir.is_dir()
+                && dir.uid() == user
+                && dir.gid() == self.socket_group
+                && dir.mode() & 0o7777 == 0o750,
+            "viewer.socket_dir must be a directory of the runner's user and viewer.socket_group with mode 0750"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -163,6 +197,10 @@ impl Settings {
             ensure!(
                 !viewer.upstream.ip().is_unspecified() && viewer.upstream.port() != 0,
                 "viewer.upstream needs an address and a port"
+            );
+            ensure!(
+                (60..=86_400).contains(&viewer.idle_seconds),
+                "viewer.idle_seconds must be between 60 and 86400"
             );
         }
         for endpoint in [Some(&self.vm), Some(&self.dns), self.bucket.as_ref()]
@@ -270,6 +308,9 @@ pub struct Record {
     /// The VM's address, kept for viewer tunnels once it has been deployed to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv4: Option<String>,
+    /// Core allowed database-viewer tunnels in the last apply job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub viewer: bool,
 }
 
 /// In-memory state of the current attempt for a record.
@@ -342,6 +383,9 @@ struct Descriptor {
     values_url: Option<Url>,
     #[serde(default)]
     values_token: Option<String>,
+    /// Core's permission for database-viewer tunnels (ADR 0010); absent is no.
+    #[serde(default)]
+    viewer: bool,
 }
 
 #[derive(Deserialize)]
@@ -371,6 +415,57 @@ fn dns_label(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
+
+/// The viewer Secret: exactly these names, each in its expected format.
+fn viewer_secrets_valid(secrets: &BTreeMap<String, String>) -> bool {
+    let token = |value: &str| {
+        value.len() == 43
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    let base64 = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+    };
+    let verifier = |value: &str| {
+        let Some(rest) = value.strip_prefix("SCRAM-SHA-256$") else {
+            return false;
+        };
+        let Some((head, keys)) = rest.split_once('$') else {
+            return false;
+        };
+        let Some((iterations, salt)) = head.split_once(':') else {
+            return false;
+        };
+        let Some((stored, server)) = keys.split_once(':') else {
+            return false;
+        };
+        value.len() <= 256
+            && iterations.parse::<u32>().is_ok_and(|n| n >= 4096)
+            && [salt, stored, server].into_iter().all(base64)
+    };
+    let names = [
+        "TABULARIS_KEY_ID",
+        "TABULARIS_PROXY_SECRET",
+        "TABULARIS_READER_PASSWORD",
+        "TABULARIS_READER_VERIFIER",
+    ];
+    secrets.len() == names.len()
+        && secrets.iter().all(|(name, value)| match name.as_str() {
+            "TABULARIS_KEY_ID" => value.len() <= 32 && dns_label(value),
+            "TABULARIS_PROXY_SECRET" | "TABULARIS_READER_PASSWORD" => token(value),
+            "TABULARIS_READER_VERIFIER" => verifier(value),
+            _ => false,
+        })
+}
+
+/// Connection options the viewer passes to PostgreSQL: read-only and short
+/// statements by default (the reader role sets the same defaults).
+const VIEWER_PGOPTIONS: &str = "-c default_transaction_read_only=on -c statement_timeout=15s \
+    -c lock_timeout=2s -c idle_in_transaction_session_timeout=30s";
 
 fn env_name(name: &str) -> bool {
     (1..=128).contains(&name.len())
@@ -440,6 +535,16 @@ async fn rpc<T>(token: &Path, message: T) -> Result<Request<T>, Failure> {
     Ok(request)
 }
 
+/// An open viewer tunnel: the ssh child, when a `PUT` last renewed it and a
+/// digest of the Secret it was opened with.
+struct Tunnel {
+    child: tokio::process::Child,
+    renewed: Instant,
+    secrets: [u8; 32],
+}
+
+type TunnelSlot = Arc<Mutex<Option<Tunnel>>>;
+
 /// One attempt's non-secret parameters.
 struct Job {
     instance: String,
@@ -486,8 +591,10 @@ pub struct Runner<R> {
     http: reqwest::Client,
     slots: Mutex<HashMap<String, Slot>>,
     viewer: Option<Viewer>,
-    /// Open viewer tunnels. Lock order: `tunnels` before `slots`.
-    tunnels: Mutex<HashMap<String, tokio::process::Child>>,
+    /// Viewer tunnels by instance. The map lock is held briefly; an
+    /// instance's own lock while its tunnel opens or closes. Lock order: an
+    /// instance's tunnel before `slots`.
+    tunnels: Mutex<HashMap<String, TunnelSlot>>,
     /// Delay between rounds of a waiting step.
     pub(crate) poll: Duration,
 }
@@ -576,7 +683,11 @@ impl<R: Remote> Runner<R> {
                 .timeout(Duration::from_secs(20))
                 .build()?,
             slots: Mutex::new(slots),
-            viewer: settings.viewer.clone(),
+            viewer: settings
+                .viewer
+                .clone()
+                .map(|viewer| viewer.check_socket_dir().map(|()| viewer))
+                .transpose()?,
             tunnels: Mutex::new(HashMap::new()),
             poll: Duration::from_secs(5),
         })
@@ -874,6 +985,7 @@ impl<R: Remote> Runner<R> {
                 .get(&job.instance)
                 .and_then(|slot| slot.record.ipv4.clone())
                 .filter(|_| kind == Kind::Apply),
+            viewer: kind == Kind::Apply && descriptor.viewer,
         };
         // Cancel and await the running attempt before any new work or answer, so
         // its steps (and their `kill_on_drop` ssh children) are gone. The old task
@@ -1014,8 +1126,16 @@ impl<R: Remote> Runner<R> {
     /// DNS → owned unprotected server → storage. `Ok(false)` while storage
     /// is still emptying.
     async fn delete_vm(&self, job: &Job) -> Result<bool, Failure> {
-        // The record already says Delete, so no tunnel opens after this.
-        if self.tunnels.lock().await.remove(&job.instance).is_some() {
+        // The record already says Delete, so no tunnel opens after this; an
+        // opening one finishes first.
+        if self
+            .tunnel_slot(&job.instance)
+            .await
+            .lock()
+            .await
+            .take()
+            .is_some()
+        {
             tracing::info!("viewer tunnel closed for deletion");
         }
         if let Some(viewer) = &self.viewer {
@@ -1144,14 +1264,23 @@ struct ViewerOpen {
 }
 
 impl<R: Remote> Runner<R> {
-    /// Address of a finished deployment that a viewer may reach.
-    async fn deployed(&self, instance: &str) -> Option<(i64, String)> {
+    /// Address of a finished deployment that Core allowed a viewer for.
+    async fn deployed(&self, instance: &str) -> Option<(i64, String, bool)> {
         let slots = self.slots.lock().await;
         let record = &slots.get(instance)?.record;
         if record.kind != Kind::Apply || !record.done {
             return None;
         }
-        Some((record.generation, record.ipv4.clone()?))
+        Some((record.generation, record.ipv4.clone()?, record.viewer))
+    }
+
+    async fn tunnel_slot(&self, instance: &str) -> TunnelSlot {
+        self.tunnels
+            .lock()
+            .await
+            .entry(instance.to_owned())
+            .or_default()
+            .clone()
     }
 
     async fn viewer_request(
@@ -1169,30 +1298,62 @@ impl<R: Remote> Runner<R> {
         Ok(viewer)
     }
 
+    /// Scale the viewer to zero and remove its Secret; logged, not returned.
+    async fn stop_viewer(&self, viewer: &Viewer, instance: &str, generation: i64, ipv4: &str) {
+        let dir = self.instance_dir(instance);
+        let target = Target {
+            instance,
+            generation,
+            host: "",
+            ipv4,
+            dir: &dir,
+            sha256: "",
+        };
+        if let Err(failure) = self.remote.viewer(&target, &viewer.deployment, None).await {
+            tracing::warn!(failure = ?failure, "viewer could not stop");
+        }
+    }
+
     async fn open_viewer(&self, instance: String, headers: HeaderMap, body: Bytes) -> Response {
         let viewer = match self.viewer_request(&instance, &headers).await {
             Ok(viewer) => viewer,
             Err(status) => return status.into_response(),
         };
-        let Ok(ViewerOpen { secrets }) = serde_json::from_slice(&body) else {
+        let Ok(ViewerOpen { mut secrets }) = serde_json::from_slice(&body) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        if secrets.is_empty()
-            || secrets.len() > 16
-            || !secrets
-                .iter()
-                .all(|(name, value)| env_name(name) && (1..=4096).contains(&value.len()))
-        {
+        if !viewer_secrets_valid(&secrets) {
             return StatusCode::BAD_REQUEST.into_response();
         }
         let span = tracing::info_span!("viewer_open", instance);
         async {
-            // Held for the whole open so a deletion cannot slip in between the
-            // check and the new tunnel.
-            let mut tunnels = self.tunnels.lock().await;
-            let Some((generation, ipv4)) = self.deployed(&instance).await else {
+            // The instance's lock: a deletion or close waits for this open.
+            let slot = self.tunnel_slot(&instance).await;
+            let mut tunnel = slot.lock().await;
+            let Some((generation, ipv4, allowed)) = self.deployed(&instance).await else {
                 return StatusCode::CONFLICT.into_response();
             };
+            if !allowed {
+                tracing::warn!("viewer refused: Core did not allow it for this instance");
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let digest: [u8; 32] = ring::digest::digest(
+                &ring::digest::SHA256,
+                &serde_json::to_vec(&secrets).unwrap_or_default(),
+            )
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 has 32 bytes");
+            let socket = viewer.socket_dir.join(format!("{instance}.sock"));
+            // A live tunnel with the same Secret: only renew its idle timer.
+            if let Some(open) = tunnel.as_mut()
+                && open.secrets == digest
+                && matches!(open.child.try_wait(), Ok(None))
+            {
+                open.renewed = Instant::now();
+                return axum::Json(serde_json::json!({ "socket": socket })).into_response();
+            }
+            *tunnel = None;
             let dir = self.instance_dir(&instance);
             let target = Target {
                 instance: &instance,
@@ -1202,50 +1363,54 @@ impl<R: Remote> Runner<R> {
                 dir: &dir,
                 sha256: "",
             };
-            if let Err(failure) = self
+            secrets.insert("PGOPTIONS".into(), VIEWER_PGOPTIONS.into());
+            // Writes the Secret and restarts the viewer, so a changed key
+            // takes effect.
+            let started = self
                 .remote
                 .viewer(&target, &viewer.deployment, Some(&secrets))
-                .await
-            {
+                .await;
+            drop(secrets);
+            if let Err(failure) = started {
                 tracing::warn!(failure = ?failure, "viewer could not start");
+                self.stop_viewer(viewer, &instance, generation, &ipv4).await;
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            drop(secrets);
-            let socket = viewer.socket_dir.join(format!("{instance}.sock"));
-            let alive = tunnels
-                .get_mut(&instance)
-                .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-            if !alive {
-                let _ = std::fs::remove_file(&socket);
-                match self.remote.tunnel(&target, &socket, viewer.upstream) {
-                    Ok(child) => tunnels.insert(instance.clone(), child),
-                    Err(failure) => {
-                        tracing::warn!(failure = ?failure, "viewer tunnel could not start");
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    }
-                };
-                // ssh binds the socket once the connection is up.
-                let mut bound = false;
-                for _ in 0..150 {
-                    if socket.exists() {
-                        bound = true;
-                        break;
-                    }
-                    let exited = tunnels
-                        .get_mut(&instance)
-                        .is_none_or(|child| !matches!(child.try_wait(), Ok(None)));
-                    if exited {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                if !bound {
-                    tunnels.remove(&instance);
-                    tracing::warn!("viewer tunnel did not bind its socket");
+            // socket_dir belongs to the runner (0750), so nobody else can
+            // place a socket here between the removal and ssh's bind.
+            let _ = std::fs::remove_file(&socket);
+            let mut child = match self.remote.tunnel(&target, &socket, viewer.upstream) {
+                Ok(child) => child,
+                Err(failure) => {
+                    tracing::warn!(failure = ?failure, "viewer tunnel could not start");
+                    self.stop_viewer(viewer, &instance, generation, &ipv4).await;
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
-                tracing::info!("viewer tunnel opened");
+            };
+            // ssh binds the socket once the connection is up.
+            let mut bound = false;
+            for _ in 0..150 {
+                if socket.exists() {
+                    bound = true;
+                    break;
+                }
+                if !matches!(child.try_wait(), Ok(None)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            if !bound {
+                drop(child);
+                tracing::warn!("viewer tunnel did not bind its socket");
+                self.stop_viewer(viewer, &instance, generation, &ipv4).await;
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            *tunnel = Some(Tunnel {
+                child,
+                renewed: Instant::now(),
+                secrets: digest,
+            });
+            tracing::info!("viewer tunnel opened");
             axum::Json(serde_json::json!({ "socket": socket })).into_response()
         }
         .instrument(span)
@@ -1253,40 +1418,84 @@ impl<R: Remote> Runner<R> {
     }
 
     async fn close_viewer(&self, instance: String, headers: HeaderMap) -> Response {
-        let viewer = match self.viewer_request(&instance, &headers).await {
-            Ok(viewer) => viewer,
-            Err(status) => return status.into_response(),
-        };
+        if let Err(status) = self.viewer_request(&instance, &headers).await {
+            return status.into_response();
+        }
         let span = tracing::info_span!("viewer_close", instance);
         async {
-            let mut tunnels = self.tunnels.lock().await;
-            if tunnels.remove(&instance).is_some() {
-                tracing::info!("viewer tunnel closed");
-            }
-            let _ = std::fs::remove_file(viewer.socket_dir.join(format!("{instance}.sock")));
-            // Without a finished deployment there is no viewer to stop.
-            let Some((generation, ipv4)) = self.deployed(&instance).await else {
-                return StatusCode::NO_CONTENT.into_response();
-            };
-            let dir = self.instance_dir(&instance);
-            let target = Target {
-                instance: &instance,
-                generation,
-                host: "",
-                ipv4: &ipv4,
-                dir: &dir,
-                sha256: "",
-            };
-            match self.remote.viewer(&target, &viewer.deployment, None).await {
-                Ok(()) => StatusCode::NO_CONTENT.into_response(),
-                Err(failure) => {
-                    tracing::warn!(failure = ?failure, "viewer could not stop");
-                    StatusCode::SERVICE_UNAVAILABLE.into_response()
-                }
+            if self.close(&instance).await {
+                StatusCode::NO_CONTENT.into_response()
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
             }
         }
         .instrument(span)
         .await
+    }
+
+    /// Close the instance's tunnel and stop its viewer; false if the viewer
+    /// could not be stopped.
+    async fn close(&self, instance: &str) -> bool {
+        let Some(viewer) = &self.viewer else {
+            return true;
+        };
+        let slot = self.tunnel_slot(instance).await;
+        let mut tunnel = slot.lock().await;
+        if tunnel.take().is_some() {
+            tracing::info!("viewer tunnel closed");
+        }
+        let _ = std::fs::remove_file(viewer.socket_dir.join(format!("{instance}.sock")));
+        // Without a finished deployment there is no viewer to stop.
+        let Some((generation, ipv4, _)) = self.deployed(instance).await else {
+            return true;
+        };
+        let dir = self.instance_dir(instance);
+        let target = Target {
+            instance,
+            generation,
+            host: "",
+            ipv4: &ipv4,
+            dir: &dir,
+            sha256: "",
+        };
+        match self.remote.viewer(&target, &viewer.deployment, None).await {
+            Ok(()) => true,
+            Err(failure) => {
+                tracing::warn!(failure = ?failure, "viewer could not stop");
+                false
+            }
+        }
+    }
+
+    /// Close tunnels no `PUT` renewed for `viewer.idle_seconds`, also when the
+    /// proxy is gone.
+    pub async fn reap_viewers(&self) {
+        let Some(viewer) = &self.viewer else {
+            return;
+        };
+        let idle = Duration::from_secs(viewer.idle_seconds);
+        let slots: Vec<(String, TunnelSlot)> = self
+            .tunnels
+            .lock()
+            .await
+            .iter()
+            .map(|(instance, slot)| (instance.clone(), slot.clone()))
+            .collect();
+        for (instance, slot) in slots {
+            let stale = slot.try_lock().is_ok_and(|mut tunnel| {
+                tunnel.as_mut().is_some_and(|open| {
+                    open.renewed.elapsed() >= idle || !matches!(open.child.try_wait(), Ok(None))
+                })
+            });
+            if stale {
+                let span = tracing::info_span!("viewer_reap", instance);
+                self.close(&instance).instrument(span).await;
+            }
+        }
+        self.tunnels
+            .lock()
+            .await
+            .retain(|_, slot| slot.try_lock().map_or(true, |tunnel| tunnel.is_some()));
     }
 }
 
@@ -1333,8 +1542,17 @@ pub async fn serve<R: Remote>(
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(settings.listen).await?;
     tracing::info!(address = %listener.local_addr()?, "dedicated-vm runner ready");
-    axum::serve(listener, runner.router())
+    let reaper = runner.clone();
+    let reaping = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            reaper.reap_viewers().await;
+        }
+    });
+    let served = axum::serve(listener, runner.router())
         .with_graceful_shutdown(shutdown)
-        .await?;
+        .await;
+    reaping.abort();
+    served?;
     Ok(())
 }

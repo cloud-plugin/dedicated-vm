@@ -92,27 +92,50 @@ customer has approved it in Core.
 ```yaml
 viewer:
   token_file: /run/spitzli/runner/viewer-token   # the proxy's own secret
-  socket_dir: /run/spitzli/viewer                # shared with the proxy's group only
+  socket_dir: /run/spitzli/viewer                # runner's user, socket_group, mode 0750
+  socket_group: 990                              # the proxy's group id
   upstream: 10.43.200.80:8080                    # viewer Service inside the VM
   deployment: tabularis
+  idle_seconds: 300                              # runner-side idle timeout
 ```
 
-`PUT /v2/instances/<id>/viewer {"secrets": {"NAME": "value"}}` needs the
-proxy's bearer token and a finished deployment (409 otherwise). It stores the
-secrets as the Secret `spitzli-viewer` in `spitzli-<id>`, scales the
-`deployment` to one ready replica and forwards `<socket_dir>/<id>.sock` to
-`upstream` with `ssh -N` over the instance's pinned host key, on its own
-connection without the control master. The socket has mode 0660; there are no
-TCP ports. It answers `200 {"socket": ...}` and keeps a live tunnel on repeated
-calls. `DELETE` closes the tunnel, scales the viewer to zero and removes the
-Secret. Deleting the instance closes its tunnel first. The chart should keep
-the viewer at zero replicas and load `spitzli-viewer` with `envFrom`. Secrets
+The runner checks `socket_dir` at start (a directory of its own user and
+`socket_group`, mode 0750) and refuses to start otherwise, so no other user
+can place a socket there.
+
+Only instances whose last apply job carried Core's `"viewer": true` get
+tunnels. Core sets it for offerings that include the viewer and have no SaaS
+mode; the runner keeps it in the instance record and answers 403 without it.
+
+`PUT /v2/instances/<id>/viewer {"secrets": {...}}` needs the proxy's bearer
+token and a finished deployment (409 otherwise). The secrets must be exactly
+`TABULARIS_KEY_ID` (DNS label, at most 32 characters),
+`TABULARIS_PROXY_SECRET` and `TABULARIS_READER_PASSWORD` (43 base64url
+characters each) and `TABULARIS_READER_VERIFIER` (a `SCRAM-SHA-256$` verifier);
+anything else is 400. The runner adds a fixed `PGOPTIONS` (read-only
+transactions, statement, lock and idle timeouts), stores everything as the
+Secret `spitzli-viewer` in `spitzli-<id>` once the `deployment` exists, restarts it (so a
+rotated key takes effect), waits for one ready replica and forwards
+`<socket_dir>/<id>.sock` to `upstream` with `ssh -N` over the instance's
+pinned host key, on its own connection without the control master. If the
+viewer or the tunnel does not start, the runner scales it back to zero and
+removes the Secret. The socket has mode 0660; there are no TCP ports. It
+answers `200 {"socket": ...}`. A repeated `PUT` with the same secrets only
+renews the tunnel's idle timer; changed secrets reopen it.
+
+`DELETE` closes the tunnel, scales the viewer to zero, removes the Secret and,
+when the chart has a `<deployment>-lock` CronJob, runs it once (it should set
+the reader role to NOLOGIN). The runner does the same for tunnels that no
+`PUT` renewed for `idle_seconds` or whose ssh connection ended. Deleting the
+instance closes its tunnel first. Each instance has its own lock, so one slow
+SSH connection does not hold up other instances. The chart should keep the
+viewer at zero replicas and load `spitzli-viewer` with `envFrom`. Secrets
 never reach the runner's disk or logs.
 
 ## State and logs
 
 Each instance has a small JSON record in `state_dir` (generation, kind,
-progress, done and, once deployed, the VM's IPv4 address), written atomically, so a restarted runner resumes and replays
+progress, done, Core's viewer permission and, once deployed, the VM's IPv4 address), written atomically, so a restarted runner resumes and replays
 finished answers. Logs carry `request_id`, `instance`, `generation`, `job` and
 `kind`.
 

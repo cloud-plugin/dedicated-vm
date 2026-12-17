@@ -270,16 +270,25 @@ fi"#
 /// deployment name is a validated DNS label.
 fn viewer_script(target: &Target<'_>, deployment: &str, open: bool) -> String {
     let namespace = alias(target.instance);
+    // Opening checks the Deployment before writing the Secret and restarts
+    // the viewer so a changed Secret (key rotation) takes effect. Closing
+    // also starts the chart's `<deployment>-lock` CronJob, which sets the
+    // reader role to NOLOGIN, when the chart has one.
     let change = if open {
         format!(
-            "k3s kubectl apply --server-side --force-conflicts --field-manager=spitzli-runner -f - >/dev/null
+            "k3s kubectl -n '{namespace}' get deployment '{deployment}' >/dev/null
+k3s kubectl apply --server-side --force-conflicts --field-manager=spitzli-runner -f - >/dev/null
+k3s kubectl -n '{namespace}' rollout restart deployment '{deployment}' >/dev/null
 k3s kubectl -n '{namespace}' scale deployment '{deployment}' --replicas=1 >/dev/null
 k3s kubectl -n '{namespace}' rollout status deployment '{deployment}' --timeout=120s >/dev/null"
         )
     } else {
         format!(
             "k3s kubectl -n '{namespace}' scale deployment '{deployment}' --replicas=0 >/dev/null
-k3s kubectl -n '{namespace}' delete secret spitzli-viewer --ignore-not-found >/dev/null"
+k3s kubectl -n '{namespace}' delete secret spitzli-viewer --ignore-not-found >/dev/null
+if k3s kubectl -n '{namespace}' get cronjob '{deployment}-lock' >/dev/null 2>&1; then
+  k3s kubectl -n '{namespace}' create job --from='cronjob/{deployment}-lock' \"{deployment}-lock-$(date +%s)\" >/dev/null
+fi"
         )
     };
     format!("set -eu\nexport KUBECONFIG=/etc/rancher/k3s/k3s.yaml\n{change}")
