@@ -656,6 +656,19 @@ impl<R: Remote> Runner<R> {
                 },
             );
         }
+        // The marker is written before the first remote mutation. After a
+        // crash there is no live tunnel, so reap every unfinished viewer.
+        let mut tunnels = HashMap::new();
+        for instance in slots.keys() {
+            if settings
+                .state_dir
+                .join(instance)
+                .join("viewer-pending")
+                .try_exists()?
+            {
+                tunnels.insert(instance.clone(), TunnelSlot::default());
+            }
+        }
         let providers = Providers {
             vm: VirtualMachinesClient::new(channel(&settings.vm)?),
             vm_token: settings.vm.rpc_token_file.clone(),
@@ -688,7 +701,7 @@ impl<R: Remote> Runner<R> {
                 .clone()
                 .map(|viewer| viewer.check_socket_dir().map(|()| viewer))
                 .transpose()?,
-            tunnels: Mutex::new(HashMap::new()),
+            tunnels: Mutex::new(tunnels),
             poll: Duration::from_secs(5),
         })
     }
@@ -1195,6 +1208,9 @@ impl<R: Remote> Runner<R> {
             return Err(Failure::Transient("VM removal not confirmed".into()));
         }
 
+        // A confirmed absent VM has neither a reader nor a Secret.
+        let _ = std::fs::remove_file(self.marker(&job.instance));
+
         if let Some((buckets, token)) = &self.providers.bucket {
             self.progress(job, Kind::Delete, STORAGE_REMOVAL).await?;
             let mut buckets = buckets.clone();
@@ -1298,8 +1314,29 @@ impl<R: Remote> Runner<R> {
         Ok(viewer)
     }
 
-    /// Scale the viewer to zero and remove its Secret; logged, not returned.
-    async fn stop_viewer(&self, viewer: &Viewer, instance: &str, generation: i64, ipv4: &str) {
+    fn marker(&self, instance: &str) -> PathBuf {
+        self.instance_dir(instance).join("viewer-pending")
+    }
+
+    fn pending(&self, instance: &str) -> bool {
+        self.marker(instance).try_exists().unwrap_or(true)
+    }
+
+    fn mark(&self, instance: &str) -> bool {
+        if let Err(error) = write_atomic(&self.marker(instance), b"cleanup required") {
+            tracing::error!(instance, %error, "cannot record viewer cleanup");
+            return false;
+        }
+        true
+    }
+
+    async fn stop_viewer(
+        &self,
+        viewer: &Viewer,
+        instance: &str,
+        generation: i64,
+        ipv4: &str,
+    ) -> bool {
         let dir = self.instance_dir(instance);
         let target = Target {
             instance,
@@ -1310,7 +1347,20 @@ impl<R: Remote> Runner<R> {
             sha256: "",
         };
         if let Err(failure) = self.remote.viewer(&target, &viewer.deployment, None).await {
-            tracing::warn!(failure = ?failure, "viewer could not stop");
+            tracing::warn!(
+                instance,
+                ?failure,
+                "viewer cleanup unconfirmed, retry pending"
+            );
+            return false;
+        }
+        match std::fs::remove_file(self.marker(instance)) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => {
+                tracing::warn!(instance, %error, "viewer cleanup marker retained");
+                false
+            }
         }
     }
 
@@ -1352,6 +1402,15 @@ impl<R: Remote> Runner<R> {
             {
                 open.renewed = Instant::now();
                 return axum::Json(serde_json::json!({ "socket": socket })).into_response();
+            }
+            if tunnel.is_none()
+                && self.pending(&instance)
+                && !self.stop_viewer(viewer, &instance, generation, &ipv4).await
+            {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            if !self.mark(&instance) {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             *tunnel = None;
             let dir = self.instance_dir(&instance);
@@ -1441,30 +1500,27 @@ impl<R: Remote> Runner<R> {
         };
         let slot = self.tunnel_slot(instance).await;
         let mut tunnel = slot.lock().await;
+        self.close_locked(viewer, instance, &mut tunnel).await
+    }
+
+    async fn close_locked(
+        &self,
+        viewer: &Viewer,
+        instance: &str,
+        tunnel: &mut Option<Tunnel>,
+    ) -> bool {
         if tunnel.take().is_some() {
-            tracing::info!("viewer tunnel closed");
+            tracing::info!(instance, "viewer tunnel closed");
         }
         let _ = std::fs::remove_file(viewer.socket_dir.join(format!("{instance}.sock")));
-        // Without a finished deployment there is no viewer to stop.
         let Some((generation, ipv4, _)) = self.deployed(instance).await else {
-            return true;
+            // A concurrent apply may temporarily hide the deployment.
+            return !self.pending(instance);
         };
-        let dir = self.instance_dir(instance);
-        let target = Target {
-            instance,
-            generation,
-            host: "",
-            ipv4: &ipv4,
-            dir: &dir,
-            sha256: "",
-        };
-        match self.remote.viewer(&target, &viewer.deployment, None).await {
-            Ok(()) => true,
-            Err(failure) => {
-                tracing::warn!(failure = ?failure, "viewer could not stop");
-                false
-            }
+        if !self.pending(instance) && !self.mark(instance) {
+            return false;
         }
+        self.stop_viewer(viewer, instance, generation, &ipv4).await
     }
 
     /// Close tunnels no `PUT` renewed for `viewer.idle_seconds`, also when the
@@ -1482,20 +1538,27 @@ impl<R: Remote> Runner<R> {
             .map(|(instance, slot)| (instance.clone(), slot.clone()))
             .collect();
         for (instance, slot) in slots {
-            let stale = slot.try_lock().is_ok_and(|mut tunnel| {
-                tunnel.as_mut().is_some_and(|open| {
+            let Ok(mut tunnel) = slot.try_lock() else {
+                continue;
+            };
+            let stale = match tunnel.as_mut() {
+                Some(open) => {
                     open.renewed.elapsed() >= idle || !matches!(open.child.try_wait(), Ok(None))
-                })
-            });
+                }
+                None => self.pending(&instance),
+            };
             if stale {
                 let span = tracing::info_span!("viewer_reap", instance);
-                self.close(&instance).instrument(span).await;
+                self.close_locked(viewer, &instance, &mut tunnel)
+                    .instrument(span)
+                    .await;
             }
         }
-        self.tunnels
-            .lock()
-            .await
-            .retain(|_, slot| slot.try_lock().map_or(true, |tunnel| tunnel.is_some()));
+        self.tunnels.lock().await.retain(|instance, slot| {
+            Arc::strong_count(slot) > 1
+                || self.pending(instance)
+                || slot.try_lock().map_or(true, |tunnel| tunnel.is_some())
+        });
     }
 }
 

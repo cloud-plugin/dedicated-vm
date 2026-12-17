@@ -123,14 +123,26 @@ removes the Secret. The socket has mode 0660; there are no TCP ports. It
 answers `200 {"socket": ...}`. A repeated `PUT` with the same secrets only
 renews the tunnel's idle timer; changed secrets reopen it.
 
-`DELETE` closes the tunnel, scales the viewer to zero, removes the Secret and,
-when the chart has a `<deployment>-lock` CronJob, runs it once (it should set
-the reader role to NOLOGIN). The runner does the same for tunnels that no
-`PUT` renewed for `idle_seconds` or whose ssh connection ended. Deleting the
-instance closes its tunnel first. Each instance has its own lock, so one slow
-SSH connection does not hold up other instances. The chart should keep the
-viewer at zero replicas and load `spitzli-viewer` with `envFrom`. Secrets
-never reach the runner's disk or logs.
+### Mandatory chart contract
+
+The chart starts at zero replicas. Label the viewer pods
+`spitzli.cloud/viewer=<deployment>` and provide a suspended CronJob named
+`<deployment>-lock`. Its container `lock` runs the Tabularis plugin's
+`sql/lock-reader.sh` using an independent owner connection and
+`TABULARIS_READER_ROLE`. It sets NOLOGIN, commits, then checks pg_roles
+in a new connection. Only a false rolcanlogin produces the termination
+message `rolcanlogin=false`. Keep the Job and its Pod until verified.
+The VM needs flock to serialize remote changes across SSH timeouts.
+
+`DELETE` closes the tunnel, scales down, waits for viewer pods to exit and
+confirms the Secret is absent. It starts the lock Job and requires completion
+and the exact proof from a successful Pod belonging to the new Job UID.
+Failure returns 503. A private `viewer-pending` file in the instance directory
+precedes any remote start. Failed starts, interrupted requests, idle tunnels,
+dead SSH connections and runner restarts trigger cleanup. The runner logs
+failures, retries on subsequent sweeps and requires cleanup before reopening
+a pending viewer. Confirmed VM deletion also clears the marker. Viewer
+credentials are never written to runner state or logs.
 
 ## State and logs
 

@@ -552,6 +552,7 @@ struct FakeRemote {
     tunnels: Arc<AtomicUsize>,
     /// The next viewer start fails.
     viewer_fails: Arc<AtomicBool>,
+    cleanup_fails: Arc<AtomicBool>,
     /// Tunnels exit at once, like a dropped ssh connection.
     tunnels_die: Arc<AtomicBool>,
 }
@@ -607,6 +608,10 @@ impl Remote for FakeRemote {
             .lock()
             .unwrap()
             .push((target.ipv4.into(), secrets.cloned()));
+        tokio::task::yield_now().await;
+        if secrets.is_none() && self.cleanup_fails.load(Ordering::SeqCst) {
+            return Err(Failure::Transient("lock unconfirmed".into()));
+        }
         if secrets.is_some() && self.viewer_fails.swap(false, Ordering::SeqCst) {
             return Err(Failure::Transient("no viewer deployment".into()));
         }
@@ -1312,4 +1317,89 @@ async fn socket_dir_must_belong_to_the_runner() {
     viewer.socket_group = viewer.socket_group.wrapping_sub(1);
     viewer.socket_dir = viewer.socket_dir.join("missing");
     assert!(Runner::open(&h.settings, h.remote.clone()).await.is_err());
+}
+
+#[tokio::test]
+async fn viewer_cleanup_survives_failed_open_close_and_restart() {
+    let mut h = Harness::start("cleanup").await;
+    h.settle(Kind::Apply, 1).await;
+    let url = format!("{}/v2/instances/{INSTANCE}/viewer", h.origin);
+    let open = || {
+        h.client
+            .put(&url)
+            .bearer_auth(VIEWER_TOKEN)
+            .json(&json!({"secrets":viewer_secrets("k1")}))
+            .send()
+    };
+    let runner = h.runner.as_ref().unwrap();
+    h.remote.viewer_fails.store(true, Ordering::SeqCst);
+    h.remote.cleanup_fails.store(true, Ordering::SeqCst);
+    assert_eq!(
+        open().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(runner.pending(INSTANCE));
+    runner.reap_viewers().await;
+    assert_eq!(
+        open().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(h.remote.tunnels.load(Ordering::SeqCst), 0);
+    h.remote.cleanup_fails.store(false, Ordering::SeqCst);
+    runner.reap_viewers().await;
+    assert!(!runner.pending(INSTANCE));
+    assert_eq!(open().await.unwrap().status(), StatusCode::OK);
+    h.remote.cleanup_fails.store(true, Ordering::SeqCst);
+    assert_eq!(
+        h.client
+            .delete(&url)
+            .bearer_auth(VIEWER_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(runner.pending(INSTANCE));
+    h.restart().await;
+    let runner = h.runner.as_ref().unwrap();
+    h.remote.cleanup_fails.store(false, Ordering::SeqCst);
+    runner.reap_viewers().await;
+    assert!(!runner.pending(INSTANCE));
+    assert!(h.remote.viewers.lock().unwrap().last().unwrap().1.is_none());
+}
+
+#[tokio::test]
+async fn parallel_open_rotation_and_idle_reap_use_one_slot() {
+    let h = Harness::start("parallel").await;
+    h.settle(Kind::Apply, 1).await;
+    let runner = h.runner.as_ref().unwrap();
+    let slot = runner.tunnel_slot(INSTANCE).await;
+    runner.reap_viewers().await;
+    assert!(Arc::ptr_eq(&slot, &runner.tunnel_slot(INSTANCE).await));
+    let url = format!("{}/v2/instances/{INSTANCE}/viewer", h.origin);
+    let open = |key| {
+        h.client
+            .put(&url)
+            .bearer_auth(VIEWER_TOKEN)
+            .json(&json!({"secrets":viewer_secrets(key)}))
+            .send()
+    };
+    let (a, b) = tokio::join!(open("k1"), open("k1"));
+    assert_eq!(a.unwrap().status(), StatusCode::OK);
+    assert_eq!(b.unwrap().status(), StatusCode::OK);
+    assert_eq!(h.remote.tunnels.load(Ordering::SeqCst), 1);
+    slot.lock().await.as_mut().unwrap().renewed -= Duration::from_secs(301);
+    let (_, a, b, c) =
+        tokio::join!(biased; runner.reap_viewers(), open("k1"),open("k2"),open("k2"));
+    for response in [a, b, c] {
+        assert_eq!(response.unwrap().status(), StatusCode::OK);
+    }
+    let (a, _) = tokio::join!(open("k2"), runner.reap_viewers());
+    assert_eq!(a.unwrap().status(), StatusCode::OK);
+    assert!(slot.lock().await.is_some());
+    assert_eq!(
+        h.remote.viewers.lock().unwrap().last().unwrap().1,
+        with_options(viewer_secrets("k2"))
+    );
 }

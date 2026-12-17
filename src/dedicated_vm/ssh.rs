@@ -270,28 +270,45 @@ fi"#
 /// deployment name is a validated DNS label.
 fn viewer_script(target: &Target<'_>, deployment: &str, open: bool) -> String {
     let namespace = alias(target.instance);
-    // Opening checks the Deployment before writing the Secret and restarts
-    // the viewer so a changed Secret (key rotation) takes effect. Closing
-    // also starts the chart's `<deployment>-lock` CronJob, which sets the
-    // reader role to NOLOGIN, when the chart has one.
+    // Serialize remote changes even if the previous SSH client timed out.
+    // The suspended chart job must attest the committed role state through
+    // its termination message (see README). Never log its output.
     let change = if open {
         format!(
-            "k3s kubectl -n '{namespace}' get deployment '{deployment}' >/dev/null
-k3s kubectl apply --server-side --force-conflicts --field-manager=spitzli-runner -f - >/dev/null
-k3s kubectl -n '{namespace}' rollout restart deployment '{deployment}' >/dev/null
-k3s kubectl -n '{namespace}' scale deployment '{deployment}' --replicas=1 >/dev/null
-k3s kubectl -n '{namespace}' rollout status deployment '{deployment}' --timeout=120s >/dev/null"
+            r#"label=$(k get deployment '{deployment}' -o go-template='{{{{index .spec.template.metadata.labels "spitzli.cloud/viewer"}}}}')
+test "$label" = '{deployment}'
+test "$(k get cronjob '{deployment}-lock' -o jsonpath='{{.spec.suspend}}')" = true
+k apply --server-side --force-conflicts --field-manager=spitzli-runner -f - >/dev/null
+k rollout restart deployment '{deployment}' >/dev/null
+k scale deployment '{deployment}' --replicas=1 >/dev/null
+k rollout status deployment '{deployment}' --timeout=120s >/dev/null"#
         )
     } else {
         format!(
-            "k3s kubectl -n '{namespace}' scale deployment '{deployment}' --replicas=0 >/dev/null
-k3s kubectl -n '{namespace}' delete secret spitzli-viewer --ignore-not-found >/dev/null
-if k3s kubectl -n '{namespace}' get cronjob '{deployment}-lock' >/dev/null 2>&1; then
-  k3s kubectl -n '{namespace}' create job --from='cronjob/{deployment}-lock' \"{deployment}-lock-$(date +%s)\" >/dev/null
-fi"
+            r#"failed=0
+k scale deployment '{deployment}' --replicas=0 >/dev/null || failed=1
+k rollout status deployment '{deployment}' --timeout=30s >/dev/null || failed=1
+pods=$(k get pods -l 'spitzli.cloud/viewer={deployment}' -o name) || failed=1
+if test -n "$pods"; then
+  k wait --for=delete pod -l 'spitzli.cloud/viewer={deployment}' --timeout=20s >/dev/null || failed=1
+fi
+k delete secret spitzli-viewer --ignore-not-found --wait=true --timeout=20s >/dev/null || failed=1
+remaining=$(k get secret spitzli-viewer --ignore-not-found -o name) || failed=1
+test -z "$remaining" || failed=1
+job=spitzli-viewer-lock
+k delete job "$job" --ignore-not-found --cascade=foreground --wait=true --timeout=20s >/dev/null
+k create job --from='cronjob/{deployment}-lock' "$job" >/dev/null
+k wait --for=condition=complete --timeout=75s "job/$job" >/dev/null
+uid=$(k get job "$job" -o jsonpath='{{.metadata.uid}}')
+test -n "$uid"
+proof=$(k get pods -l "batch.kubernetes.io/controller-uid=$uid" --field-selector=status.phase=Succeeded -o jsonpath='{{.items[*].status.containerStatuses[?(@.name=="lock")].state.terminated.message}}')
+test "$proof" = 'rolcanlogin=false'
+test "$failed" = 0"#
         )
     };
-    format!("set -eu\nexport KUBECONFIG=/etc/rancher/k3s/k3s.yaml\n{change}")
+    format!(
+        "set -eu\nexport KUBECONFIG=/etc/rancher/k3s/k3s.yaml\nexec 9>/run/spitzli-viewer.lock\nflock -w 10 9\nk() {{ k3s kubectl -n '{namespace}' \"$@\"; }}\n{change}"
+    )
 }
 
 /// `ssh -N` arguments forwarding `socket` to `upstream`, on its own connection
@@ -414,6 +431,55 @@ impl Remote for Ssh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_requires_secret_absence_completed_job_and_database_proof() {
+        let target = Target {
+            instance: "7000000000000001",
+            generation: 1,
+            host: "",
+            ipv4: "",
+            dir: Path::new("/tmp"),
+            sha256: "",
+        };
+        let script = viewer_script(&target, "tabularis", false)
+            .replace("exec 9>/run/spitzli-viewer.lock", "exec 9>/dev/null")
+            .replace("flock -w 10 9", ":");
+        let fake = r#"k3s() {
+            case "$*" in
+                *"get secret"*) echo "$remaining";;
+                *"create job"*) test "$missing" = no;;
+                *"condition=complete"*) test "$complete" = yes;;
+                *"get job"*) echo current;;
+                *"controller-uid="*) echo "$proof";;
+            esac
+        }"#;
+        for (remaining, missing, complete, proof, expected) in [
+            ("", "no", "yes", "rolcanlogin=false", true),
+            (
+                "secret/spitzli-viewer",
+                "no",
+                "yes",
+                "rolcanlogin=false",
+                false,
+            ),
+            ("", "yes", "yes", "rolcanlogin=false", false),
+            ("", "no", "no", "rolcanlogin=false", false),
+            ("", "no", "yes", "rolcanlogin=true", false),
+            ("", "no", "yes", "", false),
+        ] {
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{fake}\n{script}"))
+                .env("remaining", remaining)
+                .env("missing", missing)
+                .env("complete", complete)
+                .env("proof", proof)
+                .status()
+                .unwrap();
+            assert_eq!(status.success(), expected);
+        }
+    }
 
     #[test]
     fn scripts_parse_and_ssh_accepts_the_options() {
