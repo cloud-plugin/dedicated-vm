@@ -1,7 +1,7 @@
 //! Real [`Remote`]: the system `ssh` client with a per-VM key, the pinned host
 //! key and a ControlPath Unix socket, K3s and Helm on the VM, and an HTTPS
 //! health check of the instance host.
-use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, path::Path, process::Stdio, time::Duration};
 
 use anyhow::ensure;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -266,8 +266,71 @@ fi"#
     }
 }
 
+/// Start or stop the viewer Deployment. Secrets arrive on stdin; the
+/// deployment name is a validated DNS label.
+fn viewer_script(target: &Target<'_>, deployment: &str, open: bool) -> String {
+    let namespace = alias(target.instance);
+    // Serialize remote changes even if the previous SSH client timed out.
+    // The suspended chart job must attest the committed role state through
+    // its termination message (see README). Never log its output.
+    let change = if open {
+        format!(
+            r#"label=$(k get deployment '{deployment}' -o go-template='{{{{index .spec.template.metadata.labels "spitzli.cloud/viewer"}}}}')
+test "$label" = '{deployment}'
+test "$(k get cronjob '{deployment}-lock' -o jsonpath='{{.spec.suspend}}')" = true
+k apply --server-side --force-conflicts --field-manager=spitzli-runner -f - >/dev/null
+k rollout restart deployment '{deployment}' >/dev/null
+k scale deployment '{deployment}' --replicas=1 >/dev/null
+k rollout status deployment '{deployment}' --timeout=120s >/dev/null"#
+        )
+    } else {
+        format!(
+            r#"failed=0
+k scale deployment '{deployment}' --replicas=0 >/dev/null || failed=1
+k rollout status deployment '{deployment}' --timeout=30s >/dev/null || failed=1
+pods=$(k get pods -l 'spitzli.cloud/viewer={deployment}' -o name) || failed=1
+if test -n "$pods"; then
+  k wait --for=delete pod -l 'spitzli.cloud/viewer={deployment}' --timeout=20s >/dev/null || failed=1
+fi
+k delete secret spitzli-viewer --ignore-not-found --wait=true --timeout=20s >/dev/null || failed=1
+remaining=$(k get secret spitzli-viewer --ignore-not-found -o name) || failed=1
+test -z "$remaining" || failed=1
+job=spitzli-viewer-lock
+k delete job "$job" --ignore-not-found --cascade=foreground --wait=true --timeout=20s >/dev/null
+k create job --from='cronjob/{deployment}-lock' "$job" >/dev/null
+k wait --for=condition=complete --timeout=75s "job/$job" >/dev/null
+uid=$(k get job "$job" -o jsonpath='{{.metadata.uid}}')
+test -n "$uid"
+proof=$(k get pods -l "batch.kubernetes.io/controller-uid=$uid" --field-selector=status.phase=Succeeded -o jsonpath='{{.items[*].status.containerStatuses[?(@.name=="lock")].state.terminated.message}}')
+test "$proof" = 'rolcanlogin=false'
+test "$failed" = 0"#
+        )
+    };
+    format!(
+        "set -eu\nexport KUBECONFIG=/etc/rancher/k3s/k3s.yaml\nexec 9>/run/spitzli-viewer.lock\nflock -w 10 9\nk() {{ k3s kubectl -n '{namespace}' \"$@\"; }}\n{change}"
+    )
+}
+
+/// `ssh -N` arguments forwarding `socket` to `upstream`, on its own connection
+/// (ssh takes the first value of an option, so these come first).
+fn tunnel_arguments(target: &Target<'_>, socket: &Path, upstream: SocketAddr) -> Vec<String> {
+    let mut arguments = vec!["-N".to_owned()];
+    for option in [
+        "ControlMaster=no",
+        "ControlPath=none",
+        "ExitOnForwardFailure=yes",
+        "StreamLocalBindMask=0117",
+        "StreamLocalBindUnlink=yes",
+    ] {
+        arguments.extend(["-o".to_owned(), option.to_owned()]);
+    }
+    arguments.extend(["-L".to_owned(), format!("{}:{upstream}", socket.display())]);
+    arguments.extend(self::arguments(target));
+    arguments
+}
+
 /// The values as an Opaque Secret; base64 `data` so server-side apply prunes removed keys.
-fn secret(namespace: &str, env: &BTreeMap<String, String>) -> Vec<u8> {
+fn secret(name: &str, namespace: &str, env: &BTreeMap<String, String>) -> Vec<u8> {
     let data: BTreeMap<_, _> = env
         .iter()
         .map(|(name, value)| (name, STANDARD.encode(value)))
@@ -275,7 +338,7 @@ fn secret(namespace: &str, env: &BTreeMap<String, String>) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "apiVersion": "v1",
         "kind": "Secret",
-        "metadata": { "name": "spitzli-env", "namespace": namespace },
+        "metadata": { "name": name, "namespace": namespace },
         "type": "Opaque",
         "data": data,
     }))
@@ -316,7 +379,7 @@ impl Remote for Ssh {
         self.run(
             target,
             &install_script(target),
-            &secret(&namespace, env),
+            &secret("spitzli-env", &namespace, env),
             minutes(15),
             // Helm and kubectl errors may echo values: log the status only.
             false,
@@ -332,11 +395,91 @@ impl Remote for Ssh {
             .await
             .is_ok_and(|response| response.status().is_success())
     }
+
+    async fn viewer(
+        &self,
+        target: &Target<'_>,
+        deployment: &str,
+        secrets: Option<&BTreeMap<String, String>>,
+    ) -> Result<(), Failure> {
+        let input = secrets
+            .map(|secrets| secret("spitzli-viewer", &alias(target.instance), secrets))
+            .unwrap_or_default();
+        let script = viewer_script(target, deployment, secrets.is_some());
+        // kubectl may echo the Secret on errors: log the status only.
+        self.run(target, &script, &input, Duration::from_secs(180), false)
+            .await
+    }
+
+    fn tunnel(
+        &self,
+        target: &Target<'_>,
+        socket: &Path,
+        upstream: SocketAddr,
+    ) -> Result<tokio::process::Child, Failure> {
+        Command::new("ssh")
+            .args(tunnel_arguments(target, socket, upstream))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| Failure::Transient("ssh is not available".into()))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_requires_secret_absence_completed_job_and_database_proof() {
+        let target = Target {
+            instance: "7000000000000001",
+            generation: 1,
+            host: "",
+            ipv4: "",
+            dir: Path::new("/tmp"),
+            sha256: "",
+        };
+        let script = viewer_script(&target, "tabularis", false)
+            .replace("exec 9>/run/spitzli-viewer.lock", "exec 9>/dev/null")
+            .replace("flock -w 10 9", ":");
+        let fake = r#"k3s() {
+            case "$*" in
+                *"get secret"*) echo "$remaining";;
+                *"create job"*) test "$missing" = no;;
+                *"condition=complete"*) test "$complete" = yes;;
+                *"get job"*) echo current;;
+                *"controller-uid="*) echo "$proof";;
+            esac
+        }"#;
+        for (remaining, missing, complete, proof, expected) in [
+            ("", "no", "yes", "rolcanlogin=false", true),
+            (
+                "secret/spitzli-viewer",
+                "no",
+                "yes",
+                "rolcanlogin=false",
+                false,
+            ),
+            ("", "yes", "yes", "rolcanlogin=false", false),
+            ("", "no", "no", "rolcanlogin=false", false),
+            ("", "no", "yes", "rolcanlogin=true", false),
+            ("", "no", "yes", "", false),
+        ] {
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{fake}\n{script}"))
+                .env("remaining", remaining)
+                .env("missing", missing)
+                .env("complete", complete)
+                .env("proof", proof)
+                .status()
+                .unwrap();
+            assert_eq!(status.success(), expected);
+        }
+    }
 
     #[test]
     fn scripts_parse_and_ssh_accepts_the_options() {
@@ -362,6 +505,8 @@ mod tests {
             ssh.bootstrap_script(),
             upload_script(target.sha256),
             install_script(&target),
+            viewer_script(&target, "tabularis", true),
+            viewer_script(&target, "tabularis", false),
         ] {
             let parsed = std::process::Command::new("sh")
                 .args(["-n", "-c", &script])
@@ -385,12 +530,44 @@ mod tests {
         ] {
             assert!(config.lines().any(|found| found == line), "{line}");
         }
+
+        // The tunnel keeps the pinned host key, skips the control master and
+        // binds a Unix socket only the runner and the proxy's group can use.
+        let socket = dir.join("7000000000000001.sock");
+        let output = std::process::Command::new("ssh")
+            .arg("-G")
+            .args(tunnel_arguments(
+                &target,
+                &socket,
+                "10.43.200.80:8080".parse().unwrap(),
+            ))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let config = String::from_utf8(output.stdout).unwrap();
+        for line in [
+            "stricthostkeychecking true",
+            "hostkeyalias spitzli-7000000000000001",
+            "controlmaster false",
+            "exitonforwardfailure yes",
+            "streamlocalbindmask 0117",
+            "streamlocalbindunlink yes",
+            &format!("localforward {} [10.43.200.80]:8080", socket.display()),
+        ] {
+            assert!(config.lines().any(|found| found == line), "{line}");
+        }
+        assert!(
+            !config
+                .lines()
+                .any(|found| found.starts_with("controlpath "))
+        );
     }
 
     #[test]
     fn values_reach_the_secret_only_base64_encoded() {
         let env = BTreeMap::from([("TOKEN".to_owned(), "line one\nline 'two'".to_owned())]);
-        let secret: serde_json::Value = serde_json::from_slice(&secret("ns", &env)).unwrap();
+        let secret: serde_json::Value =
+            serde_json::from_slice(&secret("spitzli-env", "ns", &env)).unwrap();
         assert_eq!(
             secret["data"]["TOKEN"],
             STANDARD.encode("line one\nline 'two'")

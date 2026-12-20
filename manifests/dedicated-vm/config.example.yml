@@ -25,3 +25,18 @@ bootstrap:
   helm_sha256: "<sha256 of helm-v3.19.0-linux-amd64.tar.gz>"
 # Answers 2xx over public HTTPS once the workload is up.
 health_path: /healthz
+# Optional: tunnels for the database-viewer proxy (Spitzli ADR 0010). Only
+# for offerings without SaaS mode; Core refuses the viewer for SaaS offerings.
+viewer:
+  # The proxy's own secret, not Core's runner token.
+  token_file: /run/spitzli/runner/viewer-token
+  # <instance>.sock per open tunnel (0660). Must belong to the runner's user
+  # and socket_group with mode 0750; the runner refuses to start otherwise.
+  socket_dir: /run/spitzli/viewer
+  # The proxy's group id.
+  socket_group: 990
+  # The viewer Service inside each VM's cluster.
+  upstream: 10.43.200.80:8080
+  deployment: tabularis
+  # Without a renewing PUT for this long the runner closes the tunnel itself.
+  idle_seconds: 300
