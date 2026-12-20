@@ -670,6 +670,7 @@ impl Harness {
                 helm_version: "v3.19.0".into(),
                 helm_sha256: "a".repeat(64),
             },
+            env_files: BTreeMap::new(),
             health_path: "/healthz".into(),
         };
         let mut harness = Self {
@@ -1042,4 +1043,45 @@ async fn unsupported_engines_are_refused_without_fetching_values() {
     assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(h.core.values_fetched.load(Ordering::SeqCst), 0);
     assert!(h.log().is_empty());
+}
+
+#[test]
+fn env_files_add_deployment_values_and_refuse_overrides() {
+    let dir = temp_dir("env-files");
+    std::fs::write(dir.join("token"), "secret\n").unwrap();
+    let files = BTreeMap::from([("REGISTRY_TOKEN".to_owned(), dir.join("token"))]);
+    let values = BTreeMap::from([("A".to_owned(), "1".to_owned())]);
+    let merged = super::with_env_files(values, &files).ok().unwrap();
+    assert_eq!(merged["REGISTRY_TOKEN"], "secret");
+    assert_eq!(merged["A"], "1");
+    let clash = BTreeMap::from([("REGISTRY_TOKEN".to_owned(), "x".to_owned())]);
+    assert!(super::with_env_files(clash, &files).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn apply_reloads_env_files_and_retries_missing_files() {
+    let mut h = Harness::start("env").await;
+    let path = h.settings.token_file.with_file_name("registry-token");
+    h.settings
+        .env_files
+        .insert("REGISTRY_TOKEN".into(), path.clone());
+    h.restart().await;
+
+    assert_eq!(
+        h.send(Kind::Apply, 1).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(h.log().is_empty());
+
+    for generation in [1, 2] {
+        let value = format!("fixture-{generation}");
+        std::fs::write(&path, format!("{value}\r\n")).unwrap();
+        let (ready, _) = h.settle(Kind::Apply, generation).await;
+        assert_eq!(ready.status(), StatusCode::OK);
+        let mut expected = values_for(generation);
+        expected.insert("REGISTRY_TOKEN".into(), value);
+        let deploys = h.remote.deploys.lock().unwrap();
+        assert_eq!(deploys.last().unwrap().3, expected);
+    }
 }
