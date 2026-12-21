@@ -13,6 +13,7 @@ unsafe_code = "forbid"
 base64 = "0.22"
 hex = "0.4"
 ring = "0.17"
+rustix = { version = "1", features = ["fs", "process"] }
 anyhow = "1"
 axum = "0.8.9"
 plugin-server = { git = "https://github.com/spitzli/cloud.git", rev = "ad2c9736112e3241d79233e446fdf28876f09769" }

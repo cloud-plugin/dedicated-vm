@@ -1085,3 +1085,82 @@ async fn apply_reloads_env_files_and_retries_missing_files() {
         assert_eq!(deploys.last().unwrap().3, expected);
     }
 }
+
+fn live_doc(revision: u64) -> Value {
+    json!({
+        "revision":revision,
+        "health_path":format!("/ready/{revision}"),
+        "bootstrap":{
+            "k3s_channel":"v1.35",
+            "helm_version":"v3.19.0",
+            "helm_sha256":"a".repeat(64),
+        }
+    })
+}
+
+#[tokio::test]
+async fn readiness_tracks_private_live_settings_without_disclosing_state() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let mut h = Harness::start("live").await;
+    let folder = temp_dir("live-cfg");
+    let path = folder.join("current.json");
+    let remote = ssh::Ssh::new(h.settings.bootstrap.clone(), h.settings.health_path.clone())
+        .unwrap()
+        .with_live(&path)
+        .unwrap();
+    let runner = Arc::new(Runner::open(&h.settings, remote).await.unwrap());
+    let (origin, task) = crate::tests::serve(runner.clone().router()).await;
+    h._stops.push(Box::new(AbortOnDrop(task)));
+    h.origin = origin.as_str().trim_end_matches('/').into();
+    let check = async |expected| {
+        let response = h
+            .client
+            .get(origin.join("/healthz").unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        assert_eq!(header(&response, "cache-control"), Some("no-store"));
+        assert!(response.bytes().await.unwrap().is_empty());
+    };
+    check(StatusCode::SERVICE_UNAVAILABLE).await;
+    write_atomic(&path, live_doc(0).to_string().as_bytes()).unwrap();
+    check(StatusCode::NO_CONTENT).await;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    check(StatusCode::SERVICE_UNAVAILABLE).await;
+    let target = folder.join("other");
+    std::fs::rename(&path, &target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&target, &path).unwrap();
+    check(StatusCode::SERVICE_UNAVAILABLE).await;
+    write_atomic(&path, &[b' '; 8193]).unwrap();
+    check(StatusCode::SERVICE_UNAVAILABLE).await;
+    for (field, value) in [
+        ("/revision", json!(9_007_199_254_740_992_u64)),
+        ("/health_path", json!("//other.example/path")),
+        ("/health_path", json!("/a/../secret")),
+        ("/health_path", json!("/ready?key=abc")),
+        ("/bootstrap/k3s_channel", json!("v1..35")),
+        ("/bootstrap/helm_version", json!("v3.1'; command")),
+        ("/bootstrap/helm_sha256", json!("not-a-checksum")),
+    ] {
+        let mut bad = live_doc(1);
+        *bad.pointer_mut(field).unwrap() = value;
+        write_atomic(&path, bad.to_string().as_bytes()).unwrap();
+        check(StatusCode::SERVICE_UNAVAILABLE).await;
+    }
+    let mut bad = live_doc(1);
+    bad["env_files"] = json!({"override":"forbidden"});
+    write_atomic(&path, bad.to_string().as_bytes()).unwrap();
+    check(StatusCode::SERVICE_UNAVAILABLE).await;
+    assert_eq!(
+        h.send(Kind::Apply, 1).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(runner.slots.lock().await.is_empty());
+    write_atomic(&path, live_doc(2).to_string().as_bytes()).unwrap();
+    check(StatusCode::NO_CONTENT).await;
+    std::fs::remove_file(&h.settings.vm.rpc_token_file).unwrap();
+    check(StatusCode::SERVICE_UNAVAILABLE).await;
+    std::fs::remove_dir_all(folder).unwrap();
+}

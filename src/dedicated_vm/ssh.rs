@@ -8,7 +8,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use tokio::{io::AsyncWriteExt as _, process::Command};
 
-use super::{Failure, Remote, Target};
+use super::{Failure, Remote, Target, live::LiveFile};
+use std::sync::Arc;
 
 /// Pinned cluster tooling installed on a VM that does not have it yet.
 #[derive(Clone, Deserialize)]
@@ -39,14 +40,23 @@ impl Bootstrap {
 }
 
 pub struct Ssh {
+    live: Option<Arc<LiveFile>>,
     bootstrap: Bootstrap,
     health_path: String,
     http: reqwest::Client,
 }
 
 impl Ssh {
+    /// Enable live configuration for new attempts only. Pin the directory,
+    /// not the file, so an atomic settings replacement is visible.
+    pub fn with_live(mut self, path: &Path) -> anyhow::Result<Self> {
+        self.live = Some(Arc::new(LiveFile::open(path)?));
+        Ok(self)
+    }
+
     pub fn new(bootstrap: Bootstrap, health_path: String) -> anyhow::Result<Self> {
         Ok(Self {
+            live: None,
             bootstrap,
             health_path,
             http: reqwest::Client::builder()
@@ -283,6 +293,24 @@ fn secret(namespace: &str, env: &BTreeMap<String, String>) -> Vec<u8> {
 }
 
 impl Remote for Ssh {
+    async fn for_attempt(&self) -> Result<Option<Self>, Failure> {
+        let Some(file) = self.live.clone() else {
+            return Ok(None);
+        };
+        let doc = tokio::task::spawn_blocking(move || file.read())
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| Failure::Transient("live runner settings unavailable".into()))?;
+        tracing::debug!(revision = doc.revision, "captured runner settings");
+        Ok(Some(Self {
+            live: None,
+            bootstrap: doc.bootstrap,
+            health_path: doc.health_path,
+            http: self.http.clone(),
+        }))
+    }
+
     async fn deploy(
         &self,
         target: &Target<'_>,
@@ -396,5 +424,54 @@ mod tests {
             STANDARD.encode("line one\nline 'two'")
         );
         assert!(secret.get("stringData").is_none());
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn settings_are_pinned_to_attempt_and_renewed_on_the_next_one() {
+        let root = std::env::temp_dir().join(format!("dvm-attempt-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("live.json");
+        let deploy = |revision: u64, helm: &str, path: &str| {
+            let config = json!({
+                "revision": revision, "health_path": path,
+                "bootstrap": { "k3s_channel":"v1.35", "helm_version":helm, "helm_sha256":"a".repeat(64) }
+            });
+            super::super::write_atomic(&file, config.to_string().as_bytes()).unwrap()
+        };
+        let ssh = Ssh::new(
+            Bootstrap {
+                k3s_channel: "v1.34".into(),
+                helm_version: "v3.18.1".into(),
+                helm_sha256: "b".repeat(64),
+            },
+            "/default".into(),
+        )
+        .unwrap();
+        assert!(ssh.for_attempt().await.unwrap().is_none());
+        let manager = ssh.with_live(&file).unwrap();
+        deploy(1, "v3.19.1", "/first");
+        let first = manager.for_attempt().await.unwrap().unwrap();
+        deploy(2, "v3.19.2", "/second");
+        let second = manager.for_attempt().await.unwrap().unwrap();
+        assert!(
+            first
+                .bootstrap_script()
+                .contains("helm-v3.19.1-linux-amd64")
+        );
+        assert_eq!(first.health_path, "/first");
+        assert!(
+            second
+                .bootstrap_script()
+                .contains("helm-v3.19.2-linux-amd64")
+        );
+        assert_eq!(second.health_path, "/second");
+        assert!(first.live.is_none() && second.live.is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

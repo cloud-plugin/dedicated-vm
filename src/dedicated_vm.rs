@@ -29,7 +29,7 @@ use axum::{
     extract::{Path as UrlPath, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::put,
+    routing::{get, put},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -43,6 +43,7 @@ use wire::{
     vm::{VmRequest, VmState, virtual_machines_client::VirtualMachinesClient},
 };
 
+mod live;
 pub mod ssh;
 
 #[cfg(test)]
@@ -105,6 +106,14 @@ pub struct Endpoint {
     pub rpc_token_file: PathBuf,
 }
 
+fn valid_health_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() <= 256
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+}
+
 impl Settings {
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(
@@ -116,15 +125,7 @@ impl Settings {
             self.state_dir.is_absolute() && self.state_dir.as_os_str().len() <= 64,
             "state_dir must be an absolute path of at most 64 bytes"
         );
-        ensure!(
-            self.health_path.starts_with('/')
-                && self.health_path.len() <= 256
-                && self
-                    .health_path
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b)),
-            "invalid health_path"
-        );
+        ensure!(valid_health_path(&self.health_path), "invalid health_path");
         for endpoint in [Some(&self.vm), Some(&self.dns), self.bucket.as_ref()]
             .into_iter()
             .flatten()
@@ -189,6 +190,15 @@ pub struct Target<'a> {
 /// Remote steps on the instance VM: SSH bootstrap and Helm, and the public
 /// health check. One real implementation ([`ssh::Ssh`]) and a test fake.
 pub trait Remote: Send + Sync + 'static {
+    /// Capture settings before accepting a new apply. A static remote can be
+    /// reused, while a live remote returns a handle pinned to this attempt.
+    fn for_attempt(&self) -> impl Future<Output = Result<Option<Self>, Failure>> + Send
+    where
+        Self: Sized,
+    {
+        std::future::ready(Ok(None))
+    }
+
     /// Bootstrap the cluster if needed, store `env` as the Secret
     /// `spitzli-env` and `helm upgrade --install` the chart.
     fn deploy(
@@ -547,6 +557,7 @@ impl<R: Remote> Runner<R> {
 
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new()
+            .route("/healthz", get(ready::<R>))
             .route(
                 "/v2/instances/{instance}",
                 put(apply::<R>).delete(delete::<R>),
@@ -813,8 +824,12 @@ impl<R: Remote> Runner<R> {
             if !sha256_hex(&job.sha256) {
                 return refuse(Failure::Refused("plan without an artifact digest".into()));
             }
+            let remote = match self.remote.for_attempt().await {
+                Ok(remote) => remote,
+                Err(failure) => return refuse(failure),
+            };
             match self.fetch(&descriptor, &job.sha256).await {
-                Ok(inputs) => Some(inputs),
+                Ok(inputs) => Some((remote, inputs)),
                 Err(failure) => return refuse(failure),
             }
         } else {
@@ -851,9 +866,15 @@ impl<R: Remote> Runner<R> {
         let task = tokio::spawn(
             async move {
                 let outcome = match inputs {
-                    Some((values, chart)) => {
-                        runner.apply_vm(&job, values, chart).await.map(|()| true)
-                    }
+                    Some((remote, (values, chart))) => runner
+                        .apply_vm(
+                            remote.as_ref().unwrap_or(&runner.remote),
+                            &job,
+                            values,
+                            chart,
+                        )
+                        .await
+                        .map(|()| true),
                     None => runner.delete_vm(&job).await,
                 };
                 runner.finish(&job, kind, outcome).await;
@@ -902,6 +923,7 @@ impl<R: Remote> Runner<R> {
 
     async fn apply_vm(
         &self,
+        remote: &R,
         job: &Job,
         values: BTreeMap<String, String>,
         chart: Vec<u8>,
@@ -950,12 +972,12 @@ impl<R: Remote> Runner<R> {
             dir: &job.dir,
             sha256: &job.sha256,
         };
-        self.remote.deploy(&target, &chart, &values).await?;
+        remote.deploy(&target, &chart, &values).await?;
         drop(values);
 
         self.progress(job, Kind::Apply, HEALTH).await?;
         for _ in 0..HEALTH_ROUNDS {
-            if self.remote.healthy(&job.host).await {
+            if remote.healthy(&job.host).await {
                 return Ok(());
             }
             tokio::time::sleep(self.poll).await;
@@ -1066,6 +1088,26 @@ impl<R: Remote> Runner<R> {
         }
         Ok(true)
     }
+}
+
+/// Deployment-local readiness, without performing any external calls or
+/// revealing credentials, VM identities or instance state.
+async fn ready<R: Remote>(State(runner): State<Arc<Runner<R>>>) -> impl IntoResponse {
+    let p = &runner.providers;
+    let valid = runner.remote.for_attempt().await.is_ok()
+        && crate::secret(&runner.token_file).await.is_ok()
+        && crate::secret(&p.vm_token).await.is_ok()
+        && crate::secret(&p.dns_token).await.is_ok()
+        && match &p.bucket {
+            Some((_, token)) => crate::secret(token).await.is_ok(),
+            None => true,
+        };
+    let status = if valid {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, [(header::CACHE_CONTROL, "no-store")])
 }
 
 async fn apply<R: Remote>(

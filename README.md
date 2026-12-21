@@ -44,6 +44,42 @@ health_path: /healthz
 
 See [the example settings](manifests/dedicated-vm/config.example.yml).
 
+## Live runner settings
+
+Set `SPITZLI_DVM_LIVE=/run/dvm-live/current.json` to opt in. Mount the
+parent directory read-only into the runner. The operator writes one regular
+file, mode 0600, owned by the runner UID, replacing it by atomic rename in
+the same directory. Symlinks and documents larger than 8 KiB are rejected.
+Do not mount the file via a Kubernetes subPath, which would pin the old
+inode after a replacement.
+
+```json
+{
+  "revision": 1,
+  "health_path": "/healthz",
+  "bootstrap": {
+    "k3s_channel": "v1.35",
+    "helm_version": "v3.19.0",
+    "helm_sha256": "<64 lowercase hex characters for that linux-amd64 release>"
+  }
+}
+```
+
+The operator must verify the version and checksum pair independently before
+publication. An apply attempt captures its settings before fetching Core
+inputs and uses the same snapshot through bootstrap, deployment and the
+health check. Already installed tools stay installed. In-progress operations,
+completed generations and deletes keep their existing behavior. A subsequent
+apply or retry sees a newly published document. Existing VM and DNS endpoints,
+ownership, credentials, state and `env_files` stay deployment-owned. Without
+the environment variable the original startup settings remain in force.
+
+A loopback `GET /healthz` returns 204 when the local runner and provider
+credentials are readable and live settings validate. An unreadable or invalid
+live document returns 503 for readiness and new apply attempts until repaired.
+The empty response does not report external provider, VM or workload health.
+The runner still allows authorized deletion and existing-job polling.
+
 ## Apply
 
 `PUT /v2/instances/<id>` checks the bearer token, the descriptor and
